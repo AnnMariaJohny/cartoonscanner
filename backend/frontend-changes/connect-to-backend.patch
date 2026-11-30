@@ -1,0 +1,109 @@
+--- a/src/api/index.ts
++++ b/src/api/index.ts
+@@ -51,9 +51,49 @@
+ const post = (body: unknown): RequestInit => ({ method: 'POST', body: JSON.stringify(body) });
+ const seg = encodeURIComponent;
+ 
++// Sign in with Amazon Cognito (the deployed setup). Set VITE_COGNITO_REGION and VITE_USER_POOL_CLIENT_ID.
++// Without them the app calls POST /auth/login instead (only the local dev server has that).
++const COGNITO_REGION = import.meta.env.VITE_COGNITO_REGION as string | undefined;
++const COGNITO_CLIENT_ID = import.meta.env.VITE_USER_POOL_CLIENT_ID as string | undefined;
++
++async function cognitoLogin(username: string, password: string): Promise<{ token: string; name: string }> {
++  let res: Response;
++  try {
++    res = await fetch('https://cognito-idp.' + COGNITO_REGION + '.amazonaws.com/', {
++      method: 'POST',
++      headers: {
++        'Content-Type': 'application/x-amz-json-1.1',
++        'X-Amz-Target': 'AWSCognitoIdentityProviderService.InitiateAuth',
++      },
++      body: JSON.stringify({
++        AuthFlow: 'USER_PASSWORD_AUTH',
++        ClientId: COGNITO_CLIENT_ID,
++        AuthParameters: { USERNAME: username, PASSWORD: password },
++      }),
++    });
++  } catch {
++    throw new Error('Cannot reach the server. Check your connection.');
++  }
++  const data = await res.json().catch(() => null);
++  if (!res.ok) {
++    if (String(data?.__type ?? '').includes('NotAuthorized') || String(data?.__type ?? '').includes('UserNotFound')) {
++      throw new Error('Wrong username or password');
++    }
++    throw new Error(data?.message ?? 'Login failed (' + res.status + ')');
++  }
++  if (data?.ChallengeName || !data?.AuthenticationResult?.IdToken) {
++    throw new Error('This account needs its password set by an administrator.');
++  }
++  return { token: data.AuthenticationResult.IdToken as string, name: username };
++}
++
+ export const api = {
+   login: (u: string, p: string) =>
+-    m() ? mock.login(u, p) : http<{ token: string; name: string }>('/auth/login', post({ username: u, password: p })),
++    m()
++      ? mock.login(u, p)
++      : COGNITO_CLIENT_ID && COGNITO_REGION
++        ? cognitoLogin(u, p)
++        : http<{ token: string; name: string }>('/auth/login', post({ username: u, password: p })),
+ 
+   listPlannings: () => (m() ? mock.listPlannings() : http<Planning[]>('/plannings')),
+ 
+@@ -67,13 +107,14 @@
+     m() ? mock.scanOuterCarton(barcode, planningNo)
+       : http<OuterScanResult>('/scan/outer-carton', post({ barcode, planningNo })),
+ 
+-  scanPriceTag: (barcode: string, carton: OuterCarton, existing: PriceTag[], pcsPlanned: number) =>
++  scanPriceTag: (barcode: string, carton: OuterCarton, existing: PriceTag[], pcsPlanned: number, planningNo?: string) =>
+     m() ? mock.scanPriceTag(barcode, carton, existing, pcsPlanned)
+-      : http<TagScanResult>('/scan/price-tag', post({ barcode, carton, existing, pcsPlanned })),
++      : http<TagScanResult>('/scan/price-tag', post({ barcode, carton, existing, pcsPlanned, planningNo })),
+ 
+-  verifySupervisor: (supervisorId: string, password: string) =>
++  // `audit` (optional) lets the backend record which supervisor approved which wrong tag.
++  verifySupervisor: (supervisorId: string, password: string, audit?: { barcode: string; planningNo: string; code: string }) =>
+     m() ? mock.verifySupervisor(supervisorId, password)
+-      : http<{ ok: boolean }>('/supervisors/verify', post({ supervisorId, password })),
++      : http<{ ok: boolean; locked?: boolean; message?: string }>('/supervisors/verify', post({ supervisorId, password, ...audit })),
+ 
+   saveCarton: (i: SaveCartonInput) =>
+     m() ? mock.saveCarton(i) : http<ScannedCarton>('/plannings/' + seg(i.planningNo) + '/cartons', post(i)),
+--- a/src/pages/CartonScanning.tsx
++++ b/src/pages/CartonScanning.tsx
+@@ -132,7 +132,7 @@
+       const s = session.get();
+       try {
+         if (s.locked || !s.carton) return;
+-        const r = await api.scanPriceTag(code, s.carton, s.tags, s.setup.pcsPlanned);
++        const r = await api.scanPriceTag(code, s.carton, s.tags, s.setup.pcsPlanned, s.planningNo);
+         if (r.ok && r.tag) {
+           session.addTag(r.tag, source);
+           setMsg(null);
+@@ -155,9 +155,12 @@
+   const approve = async () => {
+     setSup((v) => ({ ...v, busy: true, error: '' }));
+     try {
+-      const r = await api.verifySupervisor(sup.id, sup.password);
++      const r = await api.verifySupervisor(
++        sup.id, sup.password,
++        locked ? { barcode: locked.barcode, planningNo, code: locked.error?.code ?? '' } : undefined,
++      );
+       if (!r.ok) {
+-        setSup((v) => ({ ...v, busy: false, password: '', error: 'Wrong password' }));
++        setSup((v) => ({ ...v, busy: false, password: '', error: (r as { message?: string }).message || 'Wrong password' }));
+         return;
+       }
+       session.unlock(supervisors.find((s) => s.id === sup.id)?.name ?? sup.id);
+--- a/.env.example
++++ b/.env.example
+@@ -1,2 +1,8 @@
++# Fake data in the browser (no backend). Use for development.
+ VITE_USE_MOCKS=true
+ VITE_API_URL=
++
++# Real backend on AWS: set VITE_USE_MOCKS=false and fill these (values come from `sam deploy` outputs)
++# VITE_API_URL=https://xxxxxxxx.execute-api.ap-south-1.amazonaws.com
++# VITE_COGNITO_REGION=ap-south-1
++# VITE_USER_POOL_CLIENT_ID=xxxxxxxxxxxxxxxxxxxxxxxxxx

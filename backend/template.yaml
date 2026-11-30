@@ -1,0 +1,302 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Transform: AWS::Serverless-2016-10-31
+Description: Carton Scanner backend (API Gateway + Lambda + DynamoDB + Cognito)
+
+Parameters:
+  SiteUrl:
+    Type: String
+    Default: '*'
+    Description: >-
+      Website address allowed to call the API (CORS), e.g. https://main.d123abc.amplifyapp.com (no trailing slash).
+      '*' = any site (fine for the first deploy: the API is still protected by the login token). Tighten it once the site exists.
+  DemoData:
+    Type: String
+    Default: 'true'
+    AllowedValues: ['true', 'false']
+    Description: >-
+      true = unknown outer cartons and price tags are accepted with sample rules (first deploy, demos).
+      false = only barcodes loaded into the OuterCartons and PriceTags tables are valid (production).
+  AlertEmail:
+    Type: String
+    Default: ''
+    Description: Email for alarms (optional). Leave empty for none.
+
+Conditions:
+  HasAlertEmail: !Not [!Equals [!Ref AlertEmail, '']]
+
+Globals:
+  Function:
+    Runtime: nodejs22.x
+    Architectures: [arm64]
+    MemorySize: 256
+    Timeout: 10
+    Environment:
+      Variables:
+        DEMO_DATA: !Ref DemoData
+        ALLOWED_ORIGIN: !Ref SiteUrl
+        PLANNINGS_TABLE: !Ref PlanningsTable
+        CARTONS_TABLE: !Ref CartonsTable
+        CARTON_TAGS_TABLE: !Ref CartonTagsTable
+        OUTER_CARTONS_TABLE: !Ref OuterCartonsTable
+        PRICE_TAGS_TABLE: !Ref PriceTagsTable
+        SAVE_REQUESTS_TABLE: !Ref SaveRequestsTable
+        CARTON_TYPES_TABLE: !Ref CartonTypesTable
+        SUPERVISORS_TABLE: !Ref SupervisorsTable
+        SCAN_ERRORS_TABLE: !Ref ScanErrorsTable
+        COUNTERS_TABLE: !Ref CountersTable
+
+Resources:
+  # ---------- Login ----------
+  UserPool:
+    Type: AWS::Cognito::UserPool
+    Properties:
+      UsernameConfiguration: { CaseSensitive: false }
+      AdminCreateUserConfig: { AllowAdminCreateUserOnly: true }
+      MfaConfiguration: 'OFF'
+      Policies:
+        PasswordPolicy:
+          MinimumLength: 8
+          RequireUppercase: true
+          RequireLowercase: true
+          RequireNumbers: true
+          RequireSymbols: false
+
+  UserPoolClient:
+    Type: AWS::Cognito::UserPoolClient
+    Properties:
+      UserPoolId: !Ref UserPool
+      GenerateSecret: false
+      # USER_PASSWORD_AUTH: the app signs in with a plain request (no extra library). ADMIN_USER_PASSWORD_AUTH only
+      # works with AWS admin credentials: handy for getting a test token with the AWS CLI.
+      ExplicitAuthFlows: [ALLOW_USER_PASSWORD_AUTH, ALLOW_USER_SRP_AUTH, ALLOW_REFRESH_TOKEN_AUTH, ALLOW_ADMIN_USER_PASSWORD_AUTH]
+      PreventUserExistenceErrors: ENABLED
+      # The app does not refresh tokens, so one login must last a whole shift.
+      AccessTokenValidity: 12
+      IdTokenValidity: 12
+      RefreshTokenValidity: 1
+      TokenValidityUnits: { AccessToken: hours, IdToken: hours, RefreshToken: days }
+
+  # ---------- API ----------
+  Api:
+    Type: AWS::Serverless::HttpApi
+    Properties:
+      CorsConfiguration:
+        AllowOrigins: [!Ref SiteUrl, 'http://localhost:5173']
+        AllowHeaders: [Content-Type, Authorization]
+        AllowMethods: [GET, POST, OPTIONS]
+        MaxAge: 3600
+      DefaultRouteSettings:
+        ThrottlingBurstLimit: 100
+        ThrottlingRateLimit: 50
+      Auth:
+        DefaultAuthorizer: Cognito
+        Authorizers:
+          Cognito:
+            IdentitySource: $request.header.Authorization
+            JwtConfiguration:
+              issuer: !Sub https://cognito-idp.${AWS::Region}.amazonaws.com/${UserPool}
+              audience: [!Ref UserPoolClient]
+
+  ApiLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      RetentionInDays: 30
+
+  ApiFunction:
+    Type: AWS::Serverless::Function
+    Metadata:
+      BuildMethod: esbuild
+      BuildProperties:
+        Target: es2022
+        Sourcemap: true
+        Minify: false
+        EntryPoints: [src/index.ts]
+    Properties:
+      CodeUri: .
+      Handler: index.handler
+      Environment:
+        Variables:
+          NODE_OPTIONS: --enable-source-maps
+      LoggingConfig:
+        LogGroup: !Ref ApiLogGroup
+      Policies:
+        - DynamoDBCrudPolicy: { TableName: !Ref PlanningsTable }
+        - DynamoDBCrudPolicy: { TableName: !Ref CartonsTable }
+        - DynamoDBCrudPolicy: { TableName: !Ref CartonTagsTable }
+        - DynamoDBCrudPolicy: { TableName: !Ref OuterCartonsTable }
+        - DynamoDBCrudPolicy: { TableName: !Ref PriceTagsTable }
+        - DynamoDBCrudPolicy: { TableName: !Ref SaveRequestsTable }
+        - DynamoDBCrudPolicy: { TableName: !Ref CartonTypesTable }
+        - DynamoDBCrudPolicy: { TableName: !Ref SupervisorsTable }
+        - DynamoDBCrudPolicy: { TableName: !Ref ScanErrorsTable }
+        - DynamoDBCrudPolicy: { TableName: !Ref CountersTable }
+      Events:
+        AllRoutes:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref Api
+            Path: /{proxy+}
+            Method: ANY
+        # Browser preflight requests carry no token, so this route must NOT use the login check.
+        Preflight:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref Api
+            Path: /{proxy+}
+            Method: OPTIONS
+            Auth:
+              Authorizer: NONE
+
+  # ---------- Tables (on-demand, point-in-time recovery, kept if the stack is deleted) ----------
+  PlanningsTable:
+    Type: AWS::DynamoDB::Table
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      BillingMode: PAY_PER_REQUEST
+      PointInTimeRecoverySpecification: { PointInTimeRecoveryEnabled: true }
+      AttributeDefinitions: [{ AttributeName: planningNo, AttributeType: S }]
+      KeySchema: [{ AttributeName: planningNo, KeyType: HASH }]
+
+  CartonsTable:
+    Type: AWS::DynamoDB::Table
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      BillingMode: PAY_PER_REQUEST
+      PointInTimeRecoverySpecification: { PointInTimeRecoveryEnabled: true }
+      AttributeDefinitions: [{ AttributeName: cartonNo, AttributeType: S }]
+      KeySchema: [{ AttributeName: cartonNo, KeyType: HASH }]
+
+  CartonTagsTable:
+    Type: AWS::DynamoDB::Table
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      BillingMode: PAY_PER_REQUEST
+      PointInTimeRecoverySpecification: { PointInTimeRecoveryEnabled: true }
+      AttributeDefinitions: [{ AttributeName: barcode, AttributeType: S }]
+      KeySchema: [{ AttributeName: barcode, KeyType: HASH }]
+
+  OuterCartonsTable:
+    Type: AWS::DynamoDB::Table
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      BillingMode: PAY_PER_REQUEST
+      PointInTimeRecoverySpecification: { PointInTimeRecoveryEnabled: true }
+      AttributeDefinitions: [{ AttributeName: barcode, AttributeType: S }]
+      KeySchema: [{ AttributeName: barcode, KeyType: HASH }]
+
+  PriceTagsTable:
+    Type: AWS::DynamoDB::Table
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      BillingMode: PAY_PER_REQUEST
+      PointInTimeRecoverySpecification: { PointInTimeRecoveryEnabled: true }
+      AttributeDefinitions: [{ AttributeName: barcode, AttributeType: S }]
+      KeySchema: [{ AttributeName: barcode, KeyType: HASH }]
+
+  SaveRequestsTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions: [{ AttributeName: requestId, AttributeType: S }]
+      KeySchema: [{ AttributeName: requestId, KeyType: HASH }]
+      TimeToLiveSpecification: { AttributeName: expiresAt, Enabled: true }
+
+  CartonTypesTable:
+    Type: AWS::DynamoDB::Table
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions: [{ AttributeName: code, AttributeType: S }]
+      KeySchema: [{ AttributeName: code, KeyType: HASH }]
+
+  SupervisorsTable:
+    Type: AWS::DynamoDB::Table
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      BillingMode: PAY_PER_REQUEST
+      PointInTimeRecoverySpecification: { PointInTimeRecoveryEnabled: true }
+      AttributeDefinitions: [{ AttributeName: id, AttributeType: S }]
+      KeySchema: [{ AttributeName: id, KeyType: HASH }]
+
+  ScanErrorsTable:
+    Type: AWS::DynamoDB::Table
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      BillingMode: PAY_PER_REQUEST
+      PointInTimeRecoverySpecification: { PointInTimeRecoveryEnabled: true }
+      AttributeDefinitions:
+        - { AttributeName: planningNo, AttributeType: S }
+        - { AttributeName: sk, AttributeType: S }
+      KeySchema:
+        - { AttributeName: planningNo, KeyType: HASH }
+        - { AttributeName: sk, KeyType: RANGE }
+
+  CountersTable:
+    Type: AWS::DynamoDB::Table
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      BillingMode: PAY_PER_REQUEST
+      PointInTimeRecoverySpecification: { PointInTimeRecoveryEnabled: true }
+      AttributeDefinitions: [{ AttributeName: name, AttributeType: S }]
+      KeySchema: [{ AttributeName: name, KeyType: HASH }]
+
+  # ---------- Alarms ----------
+  AlertTopic:
+    Type: AWS::SNS::Topic
+    Condition: HasAlertEmail
+    Properties:
+      Subscription: [{ Protocol: email, Endpoint: !Ref AlertEmail }]
+
+  LambdaErrorsAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmDescription: The API Lambda returned errors
+      Namespace: AWS/Lambda
+      MetricName: Errors
+      Dimensions: [{ Name: FunctionName, Value: !Ref ApiFunction }]
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 0
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: !If [HasAlertEmail, [!Ref AlertTopic], !Ref 'AWS::NoValue']
+
+  Api5xxAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmDescription: API Gateway returned several 5xx responses
+      Namespace: AWS/ApiGateway
+      MetricName: 5xx
+      Dimensions: [{ Name: ApiId, Value: !Ref Api }]
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 5
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: !If [HasAlertEmail, [!Ref AlertTopic], !Ref 'AWS::NoValue']
+
+Outputs:
+  ApiUrl: { Value: !Sub 'https://${Api}.execute-api.${AWS::Region}.amazonaws.com' }
+  UserPoolId: { Value: !Ref UserPool }
+  UserPoolClientId: { Value: !Ref UserPoolClient }
+  TablePlannings: { Value: !Ref PlanningsTable }
+  TableCartons: { Value: !Ref CartonsTable }
+  TableCartonTags: { Value: !Ref CartonTagsTable }
+  TableOuterCartons: { Value: !Ref OuterCartonsTable }
+  TablePriceTags: { Value: !Ref PriceTagsTable }
+  TableSaveRequests: { Value: !Ref SaveRequestsTable }
+  TableCartonTypes: { Value: !Ref CartonTypesTable }
+  TableSupervisors: { Value: !Ref SupervisorsTable }
+  TableScanErrors: { Value: !Ref ScanErrorsTable }
+  TableCounters: { Value: !Ref CountersTable }

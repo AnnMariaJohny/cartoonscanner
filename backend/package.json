@@ -1,0 +1,26 @@
+{
+  "name": "carton-scanner-backend",
+  "private": true,
+  "version": "1.0.0",
+  "scripts": {
+    "check": "tsc --noEmit",
+    "test": "node --import tsx --test test/memory.test.ts test/dynamo.test.ts",
+    "local": "tsx src/local.ts",
+    "create-tables": "tsx scripts/create-tables.ts",
+    "seed": "tsx scripts/seed-dynamo.ts",
+    "create-user": "tsx scripts/create-user.ts",
+    "frontend-env": "tsx scripts/frontend-env.ts"
+  },
+  "dependencies": {
+    "@aws-sdk/client-dynamodb": "^3.600.0",
+    "@aws-sdk/lib-dynamodb": "^3.600.0",
+    "bcryptjs": "^3.0.2"
+  },
+  "devDependencies": {
+    "@types/aws-lambda": "^8.10.145",
+    "@types/node": "^22.10.0",
+    "esbuild": "^0.24.0",
+    "tsx": "^4.19.0",
+    "typescript": "^5.6.3"
+  }
+}
